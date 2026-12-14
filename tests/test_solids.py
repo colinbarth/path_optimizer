@@ -175,3 +175,69 @@ def test_simplify_cuts_the_face_count_without_moving_the_bead():
     b, rb = solids.bead_compound(thin, width=2.0, height=0.2)
     assert rb.faces < ra.faces
     assert volume(b) == pytest.approx(volume(a), rel=1e-6)
+
+
+# ── plain region solid (no toolpaths) ────────────────────────────────────────
+
+def rect(x0, y0, x1, y1, *, cw=False):
+    pts = onp.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]], dtype=float)
+    return pts[::-1] if cw else pts
+
+
+def test_region_compound_extrudes_outer_boundary_and_cuts_holes():
+    # 100 x 25 mm beam with two 10 x 10 mm holes, extruded 7.5 mm tall.
+    outer = rect(0.0, 0.0, 0.100, 0.025)
+    hole1 = rect(0.015, 0.005, 0.025, 0.015)
+    hole2 = rect(0.060, 0.005, 0.070, 0.015, cw=True)
+    comp, rep = solids.region_compound([hole1, outer, hole2], height=7.5)
+    want = (100.0 * 25.0 - 2 * 10.0 * 10.0) * 7.5
+    assert volume(comp) == pytest.approx(want, rel=1e-6)
+    assert rep.solids == 1 and rep.holes == 2
+    assert not rep.dropped and not rep.invalid
+
+
+def test_region_compound_handles_disconnected_parts_and_nested_islands():
+    # Outer 40x40 with 20x20 hole and 6x6 island inside the hole, plus a separate 10x10 block.
+    outer = rect(0.0, 0.0, 0.040, 0.040)
+    hole = rect(0.010, 0.010, 0.030, 0.030)
+    island = rect(0.017, 0.017, 0.023, 0.023)
+    other = rect(0.060, 0.0, 0.070, 0.010)
+    comp, rep = solids.region_compound([outer, hole, island, other], height=5.0)
+    want = ((40.0 * 40.0 - 20.0 * 20.0) + 6.0 * 6.0 + 10.0 * 10.0) * 5.0
+    assert volume(comp) == pytest.approx(want, rel=1e-6)
+    assert rep.solids == 3 and rep.holes == 1
+    assert not rep.dropped and not rep.invalid
+
+
+def test_region_compound_height_and_z():
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    comp, _ = solids.region_compound([rect(0.0, 0.0, 0.020, 0.010)], height=10.0, z=2.0)
+    box = Bnd_Box()
+    BRepBndLib.Add_s(comp, box)
+    assert box.CornerMin().Z() == pytest.approx(2.0, abs=1e-6)
+    assert box.CornerMax().Z() == pytest.approx(12.0, abs=1e-6)
+
+
+def test_region_compound_validates_inputs():
+    with pytest.warns(UserWarning, match="no contours"):
+        solids.region_compound([], height=5.0)
+    with pytest.raises(ValueError, match="must be positive"):
+        solids.region_compound([rect(0.0, 0.0, 0.01, 0.01)], height=0.0)
+
+
+def test_step_region_round_trips_through_occ(tmp_path):
+    outer = rect(0.0, 0.0, 0.100, 0.025)
+    hole = rect(0.020, 0.005, 0.040, 0.020)
+    f = tmp_path / "part.step"
+    rep = solids.write_step_region([outer, hole], f, height=7.5)
+    assert rep.solids == 1 and rep.holes == 1
+    assert f.stat().st_size > 0
+
+    text = f.read_text(errors="replace")
+    assert "MILLI" in text and "METRE" in text
+
+    back = solids.read_step(f)
+    want = (100.0 * 25.0 - 20.0 * 15.0) * 7.5
+    assert volume(back) == pytest.approx(want, rel=1e-6)

@@ -48,7 +48,8 @@ from path_optimizer.paths import _as_paths, turn_radius
 
 #: Re-exported from :mod:`path_optimizer.paths` -- the same measure decides
 #: whether a bead can follow a path and whether it needs trimming first.
-__all__ = ["BeadReport", "bead_compound", "write_step_solid", "turn_radius",
+__all__ = ["BeadReport", "RegionReport", "bead_compound", "region_compound",
+           "write_step_solid", "write_step_region", "turn_radius",
            "read_step", "tessellate", "to_pyvista", "to_plotly", "plot"]
 
 
@@ -76,7 +77,7 @@ def _occ():
         from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffset
         from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
         from OCP.GeomAbs import GeomAbs_JoinType
-        from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
+        from OCP.gp import gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
         from OCP.GProp import GProp_GProps
         from OCP.ShapeFix import ShapeFix_Shape
         from OCP.TopAbs import TopAbs_ShapeEnum
@@ -91,7 +92,8 @@ def _occ():
         Transform=BRepBuilderAPI_Transform, Analyzer=BRepCheck_Analyzer,
         GProp=BRepGProp, Props=GProp_GProps, MakeOffset=BRepOffsetAPI_MakeOffset,
         MakePrism=BRepPrimAPI_MakePrism, JoinType=GeomAbs_JoinType,
-        Pnt=gp_Pnt, Trsf=gp_Trsf, Vec=gp_Vec, ShapeFix=ShapeFix_Shape,
+        Dir=gp_Dir, Pln=gp_Pln, Pnt=gp_Pnt, Trsf=gp_Trsf, Vec=gp_Vec,
+        ShapeFix=ShapeFix_Shape,
         ShapeEnum=TopAbs_ShapeEnum, Explorer=TopExp_Explorer)
 
 
@@ -338,6 +340,20 @@ def _translated(occ, shape, dz):
     return occ.Transform(shape, trsf, True).Shape()
 
 
+def _write_step(shape, filename, *, units: str = "MM") -> None:
+    from OCP.IFSelect import IFSelect_ReturnStatus
+    from OCP.Interface import Interface_Static
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    Interface_Static.SetCVal_s("write.step.unit", units)
+    Interface_Static.SetCVal_s("write.step.schema", "AP214IS")
+    writer = STEPControl_Writer()
+    writer.Transfer(shape, STEPControl_AsIs)
+    status = writer.Write(str(filename))
+    if status != IFSelect_ReturnStatus.IFSelect_RetDone:
+        raise RuntimeError(f"OCC refused to write {filename}: status {status}")
+
+
 def write_step_solid(paths, filename, *, width: float, height: float,
                      z: float = 0.0, scale: float = 1000.0, units: str = "MM",
                      repair: bool = True, name: str = "beads") -> BeadReport:
@@ -369,19 +385,234 @@ def write_step_solid(paths, filename, *, width: float, height: float,
         Printed by ``str()`` as one line.  Check ``dropped`` before trusting
         the file to be complete.
     """
-    from OCP.IFSelect import IFSelect_ReturnStatus
-    from OCP.Interface import Interface_Static
-    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
-
     compound, report = bead_compound(paths, width=width, height=height, z=z,
                                      scale=scale, repair=repair)
-    Interface_Static.SetCVal_s("write.step.unit", units)
-    Interface_Static.SetCVal_s("write.step.schema", "AP214IS")
-    writer = STEPControl_Writer()
-    writer.Transfer(compound, STEPControl_AsIs)
-    status = writer.Write(str(filename))
-    if status != IFSelect_ReturnStatus.IFSelect_RetDone:
-        raise RuntimeError(f"OCC refused to write {filename}: status {status}")
+    _write_step(compound, filename, units=units)
+    return report
+
+
+# ── Part solid (region without path information) ─────────────────────────────
+
+@dataclass
+class RegionReport:
+    """What became of the boundary contours on the way to a solid.
+
+    Attributes
+    ----------
+    solids : int
+        ``TopoDS_Solid`` count in the compound (one per outer boundary, plus
+        any solid islands nested inside holes).
+    holes : int
+        Interior hole loops subtracted from the planar faces.
+    faces : int
+        Faces across all solids.
+    dropped : list of int
+        Input contour indices that were degenerate or failed to build.
+    repaired : list of int
+        Outer contour indices whose solid needed ``ShapeFix``.
+    invalid : list of int
+        Outer contour indices still failing ``BRepCheck`` after repair.
+    """
+
+    solids: int = 0
+    holes: int = 0
+    faces: int = 0
+    dropped: list[int] = field(default_factory=list)
+    repaired: list[int] = field(default_factory=list)
+    invalid: list[int] = field(default_factory=list)
+
+    def __str__(self) -> str:
+        bits = [f"{self.solids} solids, {self.holes} holes, {self.faces} faces"]
+        for name, xs in (("dropped", self.dropped), ("repaired", self.repaired),
+                         ("invalid", self.invalid)):
+            if xs:
+                bits.append(f"{len(xs)} {name}")
+        return "; ".join(bits)
+
+
+def _clean_ring(nodes, scale: float) -> onp.ndarray:
+    """Scale a closed contour and drop duplicate closing / consecutive vertices."""
+    pts = onp.asarray(nodes, dtype=float) * scale
+    if len(pts) >= 2 and onp.linalg.norm(pts[-1] - pts[0]) <= 1e-9:
+        pts = pts[:-1]
+    if len(pts) < 3:
+        return onp.zeros((0, 2))
+    keep = [0]
+    for i in range(1, len(pts)):
+        if onp.linalg.norm(pts[i] - pts[keep[-1]]) > 1e-9:
+            keep.append(i)
+    ring = pts[keep]
+    if len(ring) >= 2 and onp.linalg.norm(ring[-1] - ring[0]) <= 1e-9:
+        ring = ring[:-1]
+    return ring if len(ring) >= 3 else onp.zeros((0, 2))
+
+
+def _signed_area(ring: onp.ndarray) -> float:
+    """Signed area of a 2D polygon: positive for CCW, negative for CW."""
+    x, y = ring[:, 0], ring[:, 1]
+    return 0.5 * float(onp.sum(x * onp.roll(y, -1) - onp.roll(x, -1) * y))
+
+
+def _point_in_polygon(pt: onp.ndarray, ring: onp.ndarray) -> bool:
+    """Ray-casting test for whether 2D point ``pt`` lies inside ``ring``."""
+    px, py = float(pt[0]), float(pt[1])
+    x1, y1 = ring[:, 0], ring[:, 1]
+    x2, y2 = onp.roll(x1, -1), onp.roll(y1, -1)
+    straddle = (y1 > py) != (y2 > py)
+    if not straddle.any():
+        return False
+    x_int = x1[straddle] + (py - y1[straddle]) * (x2[straddle] - x1[straddle]) / (
+        y2[straddle] - y1[straddle]
+    )
+    return bool(int(onp.sum(px < x_int)) % 2 == 1)
+
+
+def _polygon_wire(occ, ring: onp.ndarray):
+    poly = occ.MakePolygon()
+    for x, y in ring:
+        poly.Add(occ.Pnt(float(x), float(y), 0.0))
+    poly.Close()
+    return poly.Wire()
+
+
+def region_compound(contours, *, height: float, z: float = 0.0,
+                    scale: float = 1000.0, repair: bool = True):
+    """Extrude closed 2D region contours (with holes) into a ``TopoDS_Compound``.
+
+    Unlike :func:`bead_compound`, which sweeps a bead along each toolpath, this
+    builds the plain 3D solid of the optimised part itself -- outer boundaries
+    and interior holes, with no toolpath information -- so it can be sliced in
+    an external slicer or brought straight into CAD.
+
+    Containment is resolved automatically: even nesting depths (0, 2, ...) are
+    solid outer boundaries and odd depths (1, 3, ...) are holes cut out of their
+    enclosing face.
+
+    Parameters
+    ----------
+    contours : sequence of :class:`~path_optimizer.paths.Path` or ``(n, 2)`` arrays
+        Closed boundary loops, e.g. from
+        :func:`path_optimizer.paths.extract_region_contours` with ``offset=0.0``.
+    height : float
+        Extrusion height in the **file's** units (mm under the default ``scale``).
+    z : float
+        Underside of the solid, in file units.
+    scale : float
+        Mesh units to file units, default metres to millimetres.
+    repair : bool
+        Run ``ShapeFix`` on a solid that fails ``BRepCheck``.
+
+    Returns
+    -------
+    (compound, :class:`RegionReport`)
+    """
+    occ = _occ()
+    items = _as_paths(contours)
+    if not items:
+        warnings.warn("building a region compound with no contours", stacklevel=2)
+    if height <= 0:
+        raise ValueError(f"height must be positive, got {height}")
+
+    builder = occ.Builder()
+    compound = occ.Compound()
+    builder.MakeCompound(compound)
+    report = RegionReport()
+    face_kind = occ.ShapeEnum.TopAbs_FACE
+
+    valid = []
+    for k, path in enumerate(items):
+        ring = _clean_ring(path.nodes, scale)
+        if len(ring) < 3:
+            report.dropped.append(k)
+            continue
+        area = _signed_area(ring)
+        if abs(area) < 1e-12:
+            report.dropped.append(k)
+            continue
+        bbox = (float(ring[:, 0].min()), float(ring[:, 1].min()),
+                float(ring[:, 0].max()), float(ring[:, 1].max()))
+        valid.append((k, ring, area, bbox))
+
+    # Largest area first: a loop can only sit inside one with strictly larger area.
+    valid.sort(key=lambda item: abs(item[2]), reverse=True)
+
+    outers: dict[int, list[int]] = {}
+    for i, (_, ring_i, _, _) in enumerate(valid):
+        pt = ring_i[0]
+        parents = []
+        for j in range(i):
+            _, ring_j, _, (xmin, ymin, xmax, ymax) = valid[j]
+            if xmin <= pt[0] <= xmax and ymin <= pt[1] <= ymax:
+                if _point_in_polygon(pt, ring_j):
+                    parents.append(j)
+        if len(parents) % 2 == 0:
+            outers[i] = []
+        else:
+            outers[parents[-1]].append(i)
+
+    xy_plane = occ.Pln(occ.Pnt(0.0, 0.0, 0.0), occ.Dir(0.0, 0.0, 1.0))
+    for i, hole_indices in outers.items():
+        orig_k, ring, area, _ = valid[i]
+        outer_ring = ring if area > 0 else ring[::-1]
+        mk = occ.MakeFace(xy_plane, _polygon_wire(occ, outer_ring), True)
+        for h in hole_indices:
+            _, h_ring, h_area, _ = valid[h]
+            hole_ring = h_ring if h_area < 0 else h_ring[::-1]
+            mk.Add(_polygon_wire(occ, hole_ring))
+        if not mk.IsDone():
+            report.dropped.append(orig_k)
+            continue
+        solid = occ.MakePrism(
+            mk.Face(), occ.Vec(0.0, 0.0, float(height))).Shape()
+        if z:
+            solid = _translated(occ, solid, z)
+        if not occ.Analyzer(solid).IsValid():
+            if repair:
+                fix = occ.ShapeFix(solid)
+                fix.Perform()
+                solid = fix.Shape()
+            if occ.Analyzer(solid).IsValid():
+                report.repaired.append(orig_k)
+            else:
+                report.invalid.append(orig_k)
+        report.solids += _count(occ, solid, occ.ShapeEnum.TopAbs_SOLID)
+        report.holes += len(hole_indices)
+        report.faces += _count(occ, solid, face_kind)
+        builder.Add(compound, solid)
+
+    if report.dropped:
+        warnings.warn(
+            f"{len(report.dropped)} contour(s) produced no solid and are missing "
+            f"from the output: {report.dropped}", stacklevel=2)
+    return compound, report
+
+
+def write_step_region(contours, filename, *, height: float, z: float = 0.0,
+                      scale: float = 1000.0, units: str = "MM",
+                      repair: bool = True, name: str = "part") -> RegionReport:
+    """Write the extruded solid region (no toolpaths) as a STEP file.
+
+    Extrudes the closed boundary loops from
+    :func:`path_optimizer.paths.extract_region_contours` into a plain 3D B-rep
+    solid with interior holes cut out, ready for an external slicer or CAD.
+
+    Parameters
+    ----------
+    contours, height, z, scale, repair
+        See :func:`region_compound`.
+    units : str
+        What the file declares -- ``"MM"``, ``"M"``, ``"INCH"`` and the other
+        names OCC accepts.  It has to agree with ``scale``.
+    name : str
+        Unused by the writer today; kept for symmetry with :func:`write_step_solid`.
+
+    Returns
+    -------
+    :class:`RegionReport`
+    """
+    compound, report = region_compound(contours, height=height, z=z,
+                                       scale=scale, repair=repair)
+    _write_step(compound, filename, units=units)
     return report
 
 
