@@ -230,3 +230,5 @@ examples/output_*/
 *.gcode
 *.dxf
 *.step
+
+AGENTS.md
