@@ -48,6 +48,8 @@ Writes into ``examples/output_mbb_fibre/``:
 * ``paths.svg``    — the extracted fibre print paths
 * ``paths.dxf``    — the sequenced toolpath for CAD/CAM (DXF R12)
 * ``paths.step``   — the same as STEP AP214 wireframe curves
+* ``solid.step``   — the plain 3D part solid (no toolpaths), for an external
+  slicer
 * ``beads.step``   — the deposited material as B-rep solids (needs the
   ``solids`` extra; skipped without it)
 * ``design.json``  — the connected, ordered toolpath as a FullControl design
@@ -615,6 +617,16 @@ def main():
     # of 106 paths.  After `connect`, never before: the gap trimming opens is
     # one bead wide and CONNECT_TOLERANCE would weld it shut again.
     from path_optimizer import solids
+
+    # Plain 3D solid of the optimised part without any toolpath information,
+    # ready for an external slicer.  offset=0.0 gives the true part boundary
+    # rather than the half-bead-inset perimeter toolpath.
+    boundary = paths.extract_region_contours(field, offset=0.0)
+    boundary = paths.simplify(
+        paths.smooth(boundary, iterations=30), tolerance=CAD_TOLERANCE)
+    f_solid = OUT / "solid.step"
+    part_report = solids.write_step_region(boundary, f_solid, height=SOLID_HEIGHT)
+    print(f"Wrote {f_solid} ({part_report}, {f_solid.stat().st_size / 1024:.0f} kB)")
 
     # Only the fill is trimmed; the perimeter is left whole, since cutting it
     # would open a gap in the wall, which is worse than the overlap it avoids.
