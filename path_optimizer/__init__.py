@@ -2,6 +2,7 @@
 
 # optimizer first: plane/shell import the design-space types from it.
 from path_optimizer import (
+    config,
     geometry,
     materials,
     objectives,
@@ -32,6 +33,7 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     # submodules
+    "config",
     "geometry",
     "materials",
     "objectives",
